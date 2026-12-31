@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1] - 2027-01-01
+
+### Fixed
+- 三平台构建产物不再重复上传 README.md 和 LICENSE，避免 GitHub Release 资产更新返回 Not Found
+- 发布任务统一检出仓库并各上传一次说明文件和许可证
+- GitHub Actions 升级到 Node.js 24 主版本，消除 Node.js 20 弃用警告
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

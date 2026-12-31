@@ -37,7 +37,7 @@ import chain_verify
 META_FILE = "leak.json"
 GITIGNORE_FILE = ".gitignore"
 EXPORT_DIR = "export"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 GREEN = "32"
 RED = "31"

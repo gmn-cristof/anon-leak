@@ -278,4 +278,4 @@ Windows 可运行：
 scripts\preflight.cmd
 ~~~
 
-发布标签 v0.3.0 会触发 GitHub Actions 构建 Linux、macOS 和 Windows 产物。
+发布标签 v0.3.1 会触发 GitHub Actions 构建 Linux、macOS 和 Windows 产物。
