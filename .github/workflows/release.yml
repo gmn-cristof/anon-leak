@@ -47,8 +47,6 @@ jobs:
             dist/anon_leak*
             dist/chain_verify*
             dist/chain_post*
-            README.md
-            LICENSE
 
   release:
     needs: build
@@ -57,6 +55,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
@@ -67,5 +67,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
-          files: artifacts/**/*
+          files: |
+            artifacts/**/*
+            README.md
+            LICENSE
           generate_release_notes: true
