@@ -18,13 +18,16 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
+
+import anon_crypto
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-VERSION = "0.2.0"                       # 工具版本
+VERSION = "0.3.0"                       # 工具版本
 SCHEME = "anon-hash-chain-v1"          # 方案标识
 HASH_NAME = "sha256"                    # 哈希算法
 BEGIN_MARK = "-----BEGIN ANON CHAIN-----"
@@ -35,6 +38,7 @@ SECRET_DIR = os.path.join(BASE_DIR, "secret")
 DRAFTS_DIR = os.path.join(BASE_DIR, "drafts")
 POSTS_DIR = os.path.join(BASE_DIR, "posts")
 SECRET_FILE = os.path.join(SECRET_DIR, "chain_secret.json")
+SIGNING_KEY_FILE = os.path.join(SECRET_DIR, "signing_key.json")
 STATE_FILE = os.path.join(SECRET_DIR, "chain_state.json")
 
 
@@ -44,12 +48,13 @@ def configure(base_dir):
     供外部（如 anon_leak.py）在操作某个 leak 工作区前调用；
     本脚本自身运行时默认以脚本所在目录作为工作目录。
     """
-    global BASE_DIR, SECRET_DIR, DRAFTS_DIR, POSTS_DIR, SECRET_FILE, STATE_FILE
+    global BASE_DIR, SECRET_DIR, DRAFTS_DIR, POSTS_DIR, SECRET_FILE, SIGNING_KEY_FILE, STATE_FILE
     BASE_DIR = os.path.abspath(base_dir)
     SECRET_DIR = os.path.join(BASE_DIR, "secret")
     DRAFTS_DIR = os.path.join(BASE_DIR, "drafts")
     POSTS_DIR = os.path.join(BASE_DIR, "posts")
     SECRET_FILE = os.path.join(SECRET_DIR, "chain_secret.json")
+    SIGNING_KEY_FILE = os.path.join(SECRET_DIR, "signing_key.json")
     STATE_FILE = os.path.join(SECRET_DIR, "chain_state.json")
 
 
@@ -66,6 +71,14 @@ def sha256_text(text):
     return sha256_hex(text.encode("utf-8"))
 
 
+def normalize_content(text):
+    """只规范化正文的换行、行尾空白和首尾空行，不改动正文内部字符。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def ensure_dirs():
     """确保 secret/、drafts/、posts/ 三个目录存在（不存在则创建）。"""
     for directory in (SECRET_DIR, DRAFTS_DIR, POSTS_DIR):
@@ -77,6 +90,26 @@ def save_json(path, data):
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")
+
+
+def save_private_json(path, data):
+    """以私有权限写入敏感 JSON 文件。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.write("\n")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def load_json(path):
@@ -241,6 +274,57 @@ def save_secret(seed, length, created_at=None):
     })
 
 
+def create_signing_identity():
+    """创建随机匿名 Ed25519 身份和独立链 ID。"""
+    seed = anon_crypto.generate_seed()
+    public_key = anon_crypto.public_key_from_seed(seed)
+    nonce = os.urandom(32)
+    chain_id = anon_crypto.make_chain_id(public_key, nonce)
+    return {
+        "version": 2,
+        "seed": seed.hex(),
+        "public_key": public_key.hex(),
+        "nonce": nonce.hex(),
+        "chain_id": chain_id.hex(),
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def save_signing_key(identity):
+    """保存匿名签名私钥；文件权限尽可能设置为 0600。"""
+    seed = bytes.fromhex(identity["seed"])
+    public_key = anon_crypto.public_key_from_seed(seed)
+    if public_key.hex() != identity["public_key"]:
+        raise ValueError("signing key public key mismatch")
+    chain_id = anon_crypto.make_chain_id(public_key, bytes.fromhex(identity["nonce"]))
+    if chain_id.hex() != identity["chain_id"]:
+        raise ValueError("signing key chain id mismatch")
+    save_private_json(SIGNING_KEY_FILE, identity)
+
+
+def load_signing_key():
+    """读取并校验匿名签名身份。"""
+    if not os.path.exists(SIGNING_KEY_FILE):
+        print("error: missing private signing key secret/signing_key.json; create a new v2 chain", file=sys.stderr)
+        sys.exit(1)
+    try:
+        identity = load_json(SIGNING_KEY_FILE)
+        seed = bytes.fromhex(identity["seed"])
+        nonce = bytes.fromhex(identity["nonce"])
+        public_key = bytes.fromhex(identity["public_key"])
+        chain_id = bytes.fromhex(identity["chain_id"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"error: failed to read signing key: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if anon_crypto.public_key_from_seed(seed) != public_key:
+        print("error: signing key public key mismatch", file=sys.stderr)
+        sys.exit(1)
+    if anon_crypto.make_chain_id(public_key, nonce) != chain_id:
+        print("error: signing key chain id mismatch", file=sys.stderr)
+        sys.exit(1)
+    return identity
+
+
 def load_state():
     """读取 secret/chain_state.json，返回 {"published": n}；不存在时视为 0。"""
     if not os.path.exists(STATE_FILE):
@@ -252,17 +336,20 @@ def load_state():
         sys.exit(1)
 
 
-def save_state(published):
-    """把已发布数量写入 secret/chain_state.json。"""
-    save_json(STATE_FILE, {"published": published})
+def save_state(published, record_id=None):
+    """把已发布数量和最新签名记录 ID 写入 secret/chain_state.json。"""
+    state = {"published": published}
+    if record_id is not None:
+        state["record_id"] = record_id
+    save_json(STATE_FILE, state)
 
 
 # ---------------------------------------------------------------------------
 # 帖子构造
 # ---------------------------------------------------------------------------
 def make_payload(index, prev, value, content):
-    """构造第 index 帖的 payload（JSON 字典），字段严格按方案定义。"""
-    content_hash = sha256_text(content)
+    """构造旧版 v1 校验数据，供兼容读取和测试使用。"""
+    content_hash = sha256_text(normalize_content(content))
     bind = sha256_text(value + "|" + content_hash)
     return {
         "scheme": SCHEME,
@@ -275,13 +362,61 @@ def make_payload(index, prev, value, content):
     }
 
 
+def make_signed_payload(index, content, prev_id, identity):
+    """构造带匿名公钥签名的第 index 帖 v2 记录。"""
+    content_hash = hashlib.sha256(normalize_content(content).encode("utf-8")).digest()
+    public_key = bytes.fromhex(identity["public_key"])
+    chain_id = bytes.fromhex(identity["chain_id"])
+    previous = bytes.fromhex(prev_id) if prev_id else b""
+    message = anon_crypto.record_message(
+        chain_id, index, public_key, previous, content_hash
+    )
+    signature = anon_crypto.sign(bytes.fromhex(identity["seed"]), message)
+    record_id = anon_crypto.make_record_id(message, signature)
+    return {
+        "scheme": anon_crypto.SIGNED_SCHEME,
+        "hash": HASH_NAME,
+        "normalization": anon_crypto.NORMALIZATION_VERSION,
+        "index": index,
+        "author": public_key.hex(),
+        "chain_id": chain_id.hex(),
+        "prev_id": prev_id,
+        "content_hash": content_hash.hex(),
+        "signature": signature.hex(),
+        "record_id": record_id.hex(),
+    }
+
+
+def group_value(value):
+    """把摘要按四个字符一组排版，便于在帖子中阅读和复制。"""
+    return " ".join(value[i:i + 4] for i in range(0, len(value), 4))
+
+
 def render_post(content, payload):
     """把正文与 payload 拼成完整帖子文本。
 
-    格式：<正文><空行><BEGIN 标记><payload JSON><END 标记><末尾换行>。
+    格式：<正文><空行><文本签名块><末尾换行>。
     """
-    payload_text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
-    return "\n".join([content, "", BEGIN_MARK, payload_text, END_MARK, ""])
+    if payload.get("scheme") == anon_crypto.SIGNED_SCHEME:
+        prev = payload["prev_id"]
+        lines = [
+            "  anon-leak v2 · post {}".format(payload["index"]),
+            "  id     " + group_value(payload["record_id"]),
+            "  key    " + group_value(payload["author"]),
+            "  chain  " + group_value(payload["chain_id"]),
+            ("  prev   " + group_value(prev)) if prev else "  prev",
+            "  hash   " + group_value(payload["content_hash"]),
+            "  sign   " + group_value(payload["signature"]),
+        ]
+    else:
+        prev = payload["prev"]
+        lines = [
+            "  anon-leak v1 · post {}".format(payload["index"]),
+            ("  prev   " + group_value(prev)) if prev else "  prev",
+            "  chain  " + group_value(payload["value"]),
+            "  proof  " + group_value(payload["bind"]),
+        ]
+    return content + "\n\n" + "\n".join(lines) + "\n"
 
 
 def read_draft(index):
@@ -320,16 +455,22 @@ def publish(index, quiet=False):
     if content is None:
         print(f"error: draft not found: drafts/{index:02d}.txt", file=sys.stderr)
         sys.exit(1)
+    content = normalize_content(content)
 
-    prev, value = compute_values(secret, index)
-    payload = make_payload(index, prev, value, content)
+    identity = load_signing_key()
+    previous = load_state()
+    prev_id = "" if index == 1 else previous.get("record_id", "")
+    if index > 1 and not prev_id:
+        print("error: chain has no signed record id; create a new v2 chain", file=sys.stderr)
+        sys.exit(1)
+    payload = make_signed_payload(index, content, prev_id, identity)
     post_text = render_post(content, payload)
 
     post_path = os.path.join(POSTS_DIR, f"{index:02d}.txt")
     with open(post_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(post_text)
 
-    save_state(index)
+    save_state(index, payload["record_id"])
     if not quiet:
         print(f"ok: generated posts/{index:02d}.txt (post {index}, published {index}/{length})")
 
@@ -386,11 +527,15 @@ def cmd_init(args):
         print("error: length must be a positive integer", file=sys.stderr)
         sys.exit(1)
 
+    identity = create_signing_identity()
     save_secret(seed, length)
+    save_signing_key(identity)
     save_state(0)
 
     print(f"ok: chain created: length {length}, seed {seed!r}")
-    print("ok: wrote secret/chain_secret.json and secret/chain_state.json (published=0)")
+    print(f"ok: anonymous public key: {identity['public_key']}")
+    print(f"ok: chain id: {identity['chain_id']}")
+    print("ok: wrote secret signing key, chain_secret.json and chain_state.json (published=0)")
     print("warn: never publish secret/; write drafts as drafts/NN.txt (NN two-digit).")
 
 

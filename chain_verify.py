@@ -17,12 +17,15 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
+
+import anon_crypto
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEME = "anon-hash-chain-v1"
 HASH_NAME = "sha256"
 BEGIN_MARK = "-----BEGIN ANON CHAIN-----"
@@ -71,43 +74,203 @@ def sha256_text(text):
     return sha256_hex(text.encode("utf-8"))
 
 
+def normalize_content(text):
+    """只规范化正文的换行、行尾空白和首尾空行，不改动正文内部字符。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 # ---------------------------------------------------------------------------
 # 帖子解析
 # ---------------------------------------------------------------------------
+def _line_without_eol(line):
+    """只去掉一行自带的一个换行符，不改变该行的其他字符。"""
+    if line.endswith("\r\n"):
+        return line[:-2]
+    if line.endswith("\r") or line.endswith("\n"):
+        return line[:-1]
+    return line
+
+
+def _remove_post_separator(prefix):
+    """从签名块之前的内容中移除 render_post 写入的两个布局换行。"""
+    match = re.search(r"(?:\r\n|\r|\n){2}\Z", prefix)
+    if match is None:
+        return prefix
+    return prefix[:match.start()]
+
+
+def _parse_compact_payload(payload_text):
+    """解析文本签名块，返回内部 payload；不是新格式时返回 None。"""
+    lines = payload_text.strip("\r\n").splitlines()
+    if len(lines) != 4:
+        return None
+
+    header = re.fullmatch(r"[ \t]*anon-leak v1 · post ([0-9]+)[ \t]*", lines[0])
+    if header is None:
+        return None
+
+    def field(line, label):
+        match = re.fullmatch(r"[ \t]*" + label + r"(?:[ \t]+(.*?))?[ \t]*", line)
+        if match is None:
+            return None
+        value = match.group(1) or ""
+        return re.sub(r"[ \t]+", "", value)
+
+    prev = field(lines[1], "prev")
+    chain = field(lines[2], "chain")
+    proof = field(lines[3], "proof")
+    if prev is None or not chain or not proof:
+        return None
+
+    return {
+        "scheme": SCHEME,
+        "hash": HASH_NAME,
+        "index": int(header.group(1)),
+        "prev": prev,
+        "value": chain,
+        "bind": proof,
+        "_compact": True,
+    }
+
+
+def _split_compact_post(raw_text):
+    """从新格式帖子中取出正文和文本签名块；不是新格式时返回 None。"""
+    lines = raw_text.splitlines(keepends=True)
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+
+    for i in range(len(lines) - 3):
+        block = "".join(lines[i:i + 4])
+        if _parse_compact_payload(block) is None:
+            continue
+        if any(_line_without_eol(line).strip() for line in lines[i + 4:]):
+            continue
+        content = _remove_post_separator(raw_text[:offsets[i]])
+        return content, block.rstrip("\r\n")
+    return None
+
+
+def _parse_signed_payload(payload_text):
+    """解析 anon-leak v2 签名记录；不是 v2 格式时返回 None。"""
+    lines = payload_text.strip("\r\n").splitlines()
+    if len(lines) != 7:
+        return None
+    header = re.fullmatch(r"[ \t]*anon-leak v2 · post ([0-9]+)[ \t]*", lines[0])
+    if header is None:
+        return None
+
+    labels = ("id", "key", "chain", "prev", "hash", "sign")
+    values = []
+    for line, label in zip(lines[1:], labels):
+        match = re.fullmatch(
+            r"[ \t]*" + label + r"(?:[ \t]+(.*?))?[ \t]*", line
+        )
+        if match is None:
+            return None
+        values.append(re.sub(r"[ \t]+", "", match.group(1) or "").lower())
+
+    record_id, author, chain_id, prev_id, content_hash, signature = values
+    try:
+        if (len(record_id) != 64 or len(author) != 64 or
+                len(chain_id) != 64 or len(content_hash) != 64 or
+                len(signature) != 128 or
+                (prev_id and len(prev_id) != 64)):
+            return None
+        for value in (record_id, author, chain_id, content_hash, signature):
+            bytes.fromhex(value)
+        if prev_id:
+            bytes.fromhex(prev_id)
+    except ValueError:
+        return None
+
+    return {
+        "scheme": anon_crypto.SIGNED_SCHEME,
+        "hash": HASH_NAME,
+        "normalization": anon_crypto.NORMALIZATION_VERSION,
+        "index": int(header.group(1)),
+        "author": author,
+        "chain_id": chain_id,
+        "prev_id": prev_id,
+        "content_hash": content_hash,
+        "signature": signature,
+        "record_id": record_id,
+        "_signed_v2": True,
+    }
+
+
+def _split_signed_post(raw_text):
+    """从 v2 帖子中取出正文和七行签名记录；不是 v2 格式时返回 None。"""
+    lines = raw_text.splitlines(keepends=True)
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+    for i in range(len(lines) - 6):
+        block = "".join(lines[i:i + 7])
+        if _parse_signed_payload(block) is None:
+            continue
+        if any(_line_without_eol(line).strip() for line in lines[i + 7:]):
+            continue
+        content = _remove_post_separator(raw_text[:offsets[i]])
+        return content, block.rstrip("\r\n")
+    return None
+
+
 def split_post(raw_text):
     """把帖子文件文本拆成 (正文, payload 文本)。
 
-    正文取 BEGIN 标记之前的内容（去掉末尾换行），payload 取两个标记之间的内容。
-    找不到两个标记时返回 (None, None)。
+    支持新的文本签名块和旧版 BEGIN/END JSON 块。正文只移除帖子格式
+    自带的两个布局换行，不会在这里被规范化。找不到签名块时返回
+    (None, None)。
     """
-    lines = raw_text.split("\n")
-    begin_idx = None
-    end_idx = None
-    for i, line in enumerate(lines):
-        s = line.strip()
+    signed = _split_signed_post(raw_text)
+    if signed is not None:
+        return signed
+
+    compact = _split_compact_post(raw_text)
+    if compact is not None:
+        return compact
+
+    begin_start = None
+    begin_end = None
+    end_start = None
+    offset = 0
+    for line in raw_text.splitlines(keepends=True):
+        line_end = offset + len(line)
+        s = _line_without_eol(line).strip()
         if s == BEGIN_MARK:
-            begin_idx = i
+            begin_start = offset
+            begin_end = line_end
         elif s == END_MARK:
-            end_idx = i
+            end_start = offset
             break
-    if begin_idx is None or end_idx is None or begin_idx >= end_idx:
+        offset = line_end
+    if begin_start is None or end_start is None or begin_start >= end_start:
         return None, None
-    content = "\n".join(lines[:begin_idx]).rstrip("\n")
-    payload_text = "\n".join(lines[begin_idx + 1:end_idx])
+    content = _remove_post_separator(raw_text[:begin_start])
+    payload_text = raw_text[begin_end:end_start]
     return content, payload_text
 
 
 def load_post_file(path):
     """读取并解析单个帖子文件，返回 (正文, payload 字典)。
 
-    文件不存在、编码错误、缺少 ANON CHAIN 标记或 JSON 解析失败时，
-    打印中文错误并以退出码 2 退出。
+    支持新的文本签名块和旧版 ANON CHAIN JSON 标记块。文件不存在、编码
+    错误、缺少签名块或旧版 JSON 解析失败时，打印错误并以退出码 2 退出。
     """
     if not os.path.exists(path):
         print(f"error: cannot read file: {path} (not found)", file=sys.stderr)
         sys.exit(2)
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # newline="" 保留渠道带来的原始换行，供严格模式逐字节验证。
+        with open(path, "r", encoding="utf-8", newline="") as f:
             raw = f.read()
     except (OSError, UnicodeDecodeError) as exc:
         print(f"error: cannot read file: {path} ({exc})", file=sys.stderr)
@@ -115,14 +278,18 @@ def load_post_file(path):
 
     content, payload_text = split_post(raw)
     if content is None:
-        print(f"error: missing ANON CHAIN markers: {path}", file=sys.stderr)
+        print(f"error: missing post signature block: {path}", file=sys.stderr)
         sys.exit(2)
 
-    try:
-        payload = json.loads(payload_text)
-    except ValueError as exc:
-        print(f"error: payload JSON parse failed: {path} ({exc})", file=sys.stderr)
-        sys.exit(2)
+    payload = _parse_signed_payload(payload_text)
+    if payload is None:
+        payload = _parse_compact_payload(payload_text)
+    if payload is None:
+        try:
+            payload = json.loads(payload_text)
+        except ValueError as exc:
+            print(f"error: payload JSON parse failed: {path} ({exc})", file=sys.stderr)
+            sys.exit(2)
 
     return content, payload
 
@@ -130,14 +297,175 @@ def load_post_file(path):
 # ---------------------------------------------------------------------------
 # 帖子校验
 # ---------------------------------------------------------------------------
-def verify_post(name, content, payload, expected_prev):
+def _verify_signed_post(name, content, payload, expected_prev, strict,
+                        expected_author, expected_chain_id):
+    """校验 anon-leak v2 匿名签名记录。"""
+    index = payload.get("index", "?")
+    result = {
+        "name": name,
+        "index": index,
+        "ok": True,
+        "value": None,
+        "record_id": payload.get("record_id", ""),
+        "checks": {"hash": True, "sign": True, "chain": True},
+        "errors": [],
+        "detail": [],
+        "authenticated": True,
+    }
+    required = [
+        "scheme", "hash", "normalization", "index", "author", "chain_id",
+        "prev_id", "content_hash", "signature", "record_id",
+    ]
+    missing = [key for key in required if key not in payload]
+    if missing:
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        message = "signed record missing fields: " + ", ".join(missing)
+        result["errors"].append({"code": "missing", "msg": message})
+        result["detail"].append((False, message))
+        return result
+
+    if payload["scheme"] != anon_crypto.SIGNED_SCHEME:
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        result["errors"].append({"code": "scheme", "msg": "signed record scheme mismatch"})
+        return result
+    if payload["hash"] != HASH_NAME:
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        result["errors"].append({"code": "hash", "msg": "signed record hash algorithm mismatch"})
+        return result
+    if payload["normalization"] != anon_crypto.NORMALIZATION_VERSION:
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        result["errors"].append({"code": "normalization", "msg": "unsupported normalization version"})
+        return result
+
+    try:
+        author = bytes.fromhex(payload["author"])
+        chain_id = bytes.fromhex(payload["chain_id"])
+        prev_id = bytes.fromhex(payload["prev_id"]) if payload["prev_id"] else b""
+        displayed_hash = bytes.fromhex(payload["content_hash"])
+        signature = bytes.fromhex(payload["signature"])
+        if (len(author) != 32 or len(chain_id) != 32 or
+                len(displayed_hash) != 32 or len(signature) != 64 or
+                (prev_id and len(prev_id) != 32)):
+            raise ValueError("invalid signed field length")
+        message = anon_crypto.record_message(
+            chain_id, payload["index"], author, prev_id, displayed_hash
+        )
+    except (ValueError, TypeError):
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        result["errors"].append({"code": "format", "msg": "invalid signed record encoding"})
+        return result
+
+    if not anon_crypto.verify(author, message, signature):
+        result["ok"] = False
+        result["authenticated"] = False
+        result["checks"]["sign"] = False
+        result["detail"].append((False, "signature mismatch"))
+        result["errors"].append({"code": "signature", "msg": "signature mismatch"})
+    else:
+        result["detail"].append((True, "signature ok"))
+
+    expected_hash = hashlib.sha256(
+        (content if strict else normalize_content(content)).encode("utf-8")
+    ).digest()
+    if displayed_hash == expected_hash:
+        result["detail"].append((True, "content hash ok"))
+    else:
+        result["ok"] = False
+        result["checks"]["hash"] = False
+        result["detail"].append((False, "content hash mismatch"))
+        result["errors"].append({
+            "code": "content_hash",
+            "msg": "content_hash mismatch (post tampered)",
+            "expected": expected_hash.hex(),
+            "actual": displayed_hash.hex(),
+        })
+
+    computed_id = anon_crypto.make_record_id(message, signature).hex()
+    result["record_id"] = computed_id
+    if computed_id != payload["record_id"]:
+        result["ok"] = False
+        result["checks"]["chain"] = False
+        result["detail"].append((False, "record id mismatch"))
+        result["errors"].append({
+            "code": "record_id",
+            "msg": "record id mismatch",
+            "expected": computed_id,
+            "actual": payload["record_id"],
+        })
+
+    if index == 1:
+        if prev_id == b"":
+            result["detail"].append((True, "genesis ok"))
+        else:
+            result["ok"] = False
+            result["checks"]["chain"] = False
+            result["errors"].append({"code": "anchor", "msg": "genesis prev must be empty"})
+    else:
+        if expected_prev is None:
+            result["ok"] = False
+            result["checks"]["chain"] = False
+            result["errors"].append({
+                "code": "chain",
+                "msg": "missing previous signed record for post %s" % index,
+            })
+        elif payload["prev_id"] != expected_prev:
+            result["ok"] = False
+            result["checks"]["chain"] = False
+            result["errors"].append({
+                "code": "chain",
+                "msg": "prev record id mismatch",
+                "expected": expected_prev,
+                "actual": payload["prev_id"],
+            })
+        else:
+            result["detail"].append((True, "previous signed record ok"))
+
+    if expected_author is not None and payload["author"] != expected_author:
+        result["ok"] = False
+        result["checks"]["chain"] = False
+        result["errors"].append({
+            "code": "author",
+            "msg": "author public key changed within chain",
+            "expected": expected_author,
+            "actual": payload["author"],
+        })
+    if expected_chain_id is not None and payload["chain_id"] != expected_chain_id:
+        result["ok"] = False
+        result["checks"]["chain"] = False
+        result["errors"].append({
+            "code": "chain_id",
+            "msg": "chain id changed within signed chain",
+            "expected": expected_chain_id,
+            "actual": payload["chain_id"],
+        })
+    return result
+
+
+def verify_post(name, content, payload, expected_prev, strict=False,
+                expected_author=None, expected_chain_id=None):
     """校验单帖，返回结构化结果（不直接打印）。
 
     name 为展示用文件名；expected_prev 为上一帖公开的 value（第 1 帖或
     缺失上一帖时传 None）。返回字典：
       name, index, ok, value, checks:{hash,bind,chain}, errors, detail
-    校验规则与原实现完全一致。
+    默认模式兼容规范化前后的正文哈希，strict 模式只校验原始正文。
     """
+    if payload.get("_signed_v2"):
+        return _verify_signed_post(
+            name, content, payload, expected_prev, strict,
+            expected_author, expected_chain_id
+        )
+
     index = payload.get("index", "?")
     result = {
         "name": name,
@@ -147,9 +475,12 @@ def verify_post(name, content, payload, expected_prev):
         "checks": {"hash": True, "bind": True, "chain": True},
         "errors": [],
         "detail": [],
+        "authenticated": False,
     }
 
-    required = ["scheme", "hash", "index", "prev", "value", "content_hash", "bind"]
+    required = ["scheme", "hash", "index", "prev", "value", "bind"]
+    if not payload.get("_compact"):
+        required.append("content_hash")
     missing = [k for k in required if k not in payload]
     if missing:
         result["ok"] = False
@@ -173,35 +504,61 @@ def verify_post(name, content, payload, expected_prev):
     prev = payload["prev"]
     result["value"] = value
 
-    # 正文哈希：content_hash == SHA256(正文)
-    expected_content_hash = sha256_text(content)
-    if payload["content_hash"] == expected_content_hash:
-        result["detail"].append((True, "content hash ok"))
-    else:
-        result["ok"] = False
-        result["checks"]["hash"] = False
-        result["detail"].append((False, "content hash mismatch"))
-        result["errors"].append({
-            "code": "content_hash",
-            "msg": "content_hash mismatch (post tampered)",
-            "expected": expected_content_hash,
-            "actual": payload["content_hash"],
-        })
+    # 默认依次尝试规范化正文和原始正文；严格模式只接受原始正文。
+    content_hashes = [sha256_text(content if strict else normalize_content(content))]
+    if not strict:
+        content_hashes.append(sha256_text(content))
 
-    # 内容绑定：bind == SHA256(value + "|" + content_hash)
-    expected_bind = sha256_text(value + "|" + payload["content_hash"])
-    if payload["bind"] == expected_bind:
-        result["detail"].append((True, "bind ok"))
+    if payload.get("_compact"):
+        # 新格式只保存 proof=bind，content_hash 由候选正文现场计算。
+        matched_hash = None
+        for candidate_hash in content_hashes:
+            candidate_bind = sha256_text(value + "|" + candidate_hash)
+            if payload["bind"] == candidate_bind:
+                matched_hash = candidate_hash
+                break
+        if matched_hash is not None:
+            result["detail"].append((True, "content proof ok"))
+        else:
+            expected_bind = sha256_text(value + "|" + content_hashes[0])
+            result["ok"] = False
+            result["checks"]["hash"] = False
+            result["detail"].append((False, "content proof mismatch"))
+            result["errors"].append({
+                "code": "content_hash",
+                "msg": "content_hash mismatch (post tampered)",
+                "expected": expected_bind,
+                "actual": payload["bind"],
+            })
     else:
-        result["ok"] = False
-        result["checks"]["bind"] = False
-        result["detail"].append((False, "bind mismatch"))
-        result["errors"].append({
-            "code": "bind",
-            "msg": "bind mismatch",
-            "expected": expected_bind,
-            "actual": payload["bind"],
-        })
+        # 兼容旧 JSON payload：分别校验 content_hash 和 bind。
+        expected_content_hash = content_hashes[0]
+        if payload["content_hash"] in content_hashes:
+            result["detail"].append((True, "content hash ok"))
+        else:
+            result["ok"] = False
+            result["checks"]["hash"] = False
+            result["detail"].append((False, "content hash mismatch"))
+            result["errors"].append({
+                "code": "content_hash",
+                "msg": "content_hash mismatch (post tampered)",
+                "expected": expected_content_hash,
+                "actual": payload["content_hash"],
+            })
+
+        expected_bind = sha256_text(value + "|" + payload["content_hash"])
+        if payload["bind"] == expected_bind:
+            result["detail"].append((True, "bind ok"))
+        else:
+            result["ok"] = False
+            result["checks"]["bind"] = False
+            result["detail"].append((False, "bind mismatch"))
+            result["errors"].append({
+                "code": "bind",
+                "msg": "bind mismatch",
+                "expected": expected_bind,
+                "actual": payload["bind"],
+            })
 
     # 链值连续 / 锚点
     if idx == 1:
@@ -237,11 +594,11 @@ def verify_post(name, content, payload, expected_prev):
 # ---------------------------------------------------------------------------
 # 链条校验
 # ---------------------------------------------------------------------------
-def verify_chain(posts):
+def verify_chain(posts, strict=False):
     """对已载入的帖子列表按 index 排序后整体校验，返回 (all_ok, results)。
 
     posts 为 [(name, content, payload), ...] 列表；results 为按展示顺序排列的
-    每个帖子的 verify_post 结果字典。
+    每个帖子的 verify_post 结果字典。strict 会传递给逐帖校验。
     """
     results = []
     if not posts:
@@ -254,11 +611,17 @@ def verify_chain(posts):
 
     all_ok = True
     expected_prev = None
+    expected_author = None
+    expected_chain_id = None
     expect_index = 1
     for name, content, payload in ordered:
         idx = payload.get("index")
         if idx != expect_index:
-            res = verify_post(name, content, payload, None)
+            res = verify_post(
+                name, content, payload, None, strict=strict,
+                expected_author=expected_author,
+                expected_chain_id=expected_chain_id,
+            )
             res["ok"] = False
             res["errors"].insert(0, {"code": "gap", "msg": f"index not continuous: expected {expect_index}, got {idx}"})
             res["detail"].insert(0, (False, f"index not continuous: expected {expect_index}, got {idx}"))
@@ -267,10 +630,20 @@ def verify_chain(posts):
             if isinstance(idx, int):
                 expect_index = idx + 1
             continue
-        res = verify_post(name, content, payload, expected_prev)
+        res = verify_post(
+            name, content, payload, expected_prev, strict=strict,
+            expected_author=expected_author,
+            expected_chain_id=expected_chain_id,
+        )
         results.append(res)
         all_ok = all_ok and res["ok"]
-        expected_prev = res.get("value")
+        if payload.get("_signed_v2"):
+            if expected_author is None:
+                expected_author = payload.get("author")
+                expected_chain_id = payload.get("chain_id")
+            expected_prev = res.get("record_id")
+        else:
+            expected_prev = res.get("value")
         expect_index += 1
 
     return all_ok, results
@@ -286,16 +659,20 @@ def print_results(results, ok):
         print("  no posts to verify")
         return
 
-    def cell(text, good):
-        return color(text.ljust(6), GREEN if good else RED)
+    def cell(text, state):
+        if state is None:
+            return color(text.ljust(6), YELLOW)
+        return color(text.ljust(6), GREEN if state else RED)
 
-    print(f"{'POST':<6} {'HASH':<6} {'BIND':<6} {'CHAIN':<6}")
+    print(f"{'POST':<6} {'HASH':<6} {'SIGN':<6} {'CHAIN':<6}")
     for r in results:
         idx = r["index"]
         post = f"{idx:02d}" if isinstance(idx, int) else str(idx)
         c = r["checks"]
+        sign = c.get("sign", None)
+        sign_text = "n/a" if sign is None else ("ok" if sign else "FAIL")
         print(f"{post:<6} {cell('ok' if c['hash'] else 'FAIL', c['hash'])} "
-              f"{cell('ok' if c['bind'] else 'FAIL', c['bind'])} "
+              f"{cell(sign_text, sign)} "
               f"{cell('ok' if c['chain'] else 'FAIL', c['chain'])}")
     print()
     print_summary(ok, results)
@@ -305,7 +682,16 @@ def print_summary(ok, results):
     """打印验证总结（不含表格）；失败时附带错误详情。"""
     if ok:
         n = len(results)
-        print(color(f"verify: pass ({n} posts, same origin, order ok, no tamper)", GREEN))
+        if all(r.get("authenticated") for r in results):
+            print(color(
+                f"verify: pass ({n} posts, signed chain, order ok, no tamper)",
+                GREEN,
+            ))
+        else:
+            print(color(
+                f"verify: pass ({n} posts, legacy checksum only, no author signature)",
+                YELLOW,
+            ))
     else:
         print(color("verify: FAIL", RED))
         for r in results:
@@ -337,7 +723,10 @@ def collect_dir(dirpath):
     if not os.path.isdir(dirpath):
         print(f"error: directory not found: {dirpath}", file=sys.stderr)
         sys.exit(2)
-    names = sorted(n for n in os.listdir(dirpath) if n.endswith(".txt"))
+    names = sorted(
+        n for n in os.listdir(dirpath)
+        if n.endswith(".txt") and n != "README.txt"
+    )
     if not names:
         print(f"error: no .txt post files in directory: {dirpath}", file=sys.stderr)
         sys.exit(2)
@@ -355,6 +744,7 @@ def parse_args(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true", help="print per-post detail")
     parser.add_argument("-q", "--quiet", action="store_true", help="print only the result line")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    parser.add_argument("--strict", action="store_true", help="verify raw content without normalization")
     return parser.parse_args(argv)
 
 
@@ -377,7 +767,7 @@ def main(argv=None):
         content, payload = load_post_file(p)
         posts.append((os.path.basename(p), content, payload))
 
-    ok, results = verify_chain(posts)
+    ok, results = verify_chain(posts, strict=args.strict)
     if VERBOSE:
         print_verbose(results)
         print()

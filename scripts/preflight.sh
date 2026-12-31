@@ -11,7 +11,7 @@ PY="${PYTHON:-python3}"
 
 # 1. 三个 .py 文件无 emoji
 if grep -P '[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{2705}\x{274C}\x{26A0}]' \
-     anon_leak.py chain_post.py chain_verify.py >/dev/null 2>&1; then
+     anon_leak.py chain_post.py chain_verify.py anon_crypto.py >/dev/null 2>&1; then
   fail "emoji found in .py files"
 fi
 
@@ -21,14 +21,14 @@ if [ -z "$(git check-ignore secret/ 2>/dev/null)" ]; then
 fi
 
 # 3. 无硬编码绝对路径（/home/ 或 C:\）
-if grep -En '/home/|C:\\' anon_leak.py chain_post.py chain_verify.py >/dev/null 2>&1; then
+if grep -En '/home/|C:\\' anon_leak.py chain_post.py chain_verify.py anon_crypto.py >/dev/null 2>&1; then
   fail "hardcoded absolute path found"
 fi
 
 # 4. 无第三方依赖（只标准库 + 内部模块 chain_post / chain_verify）
 "$PY" - <<'PY'
 import ast, sys
-INTERNAL = {"chain_post", "chain_verify"}
+INTERNAL = {"anon_crypto", "chain_post", "chain_verify"}
 try:
     STDLIB = set(sys.stdlib_module_names)
 except AttributeError:  # Python < 3.10
@@ -40,7 +40,7 @@ except AttributeError:  # Python < 3.10
         "binascii", "hmac", "secrets", "socket", "tempfile", "threading", "traceback",
     }
 bad = []
-for fn in ("anon_leak.py", "chain_post.py", "chain_verify.py"):
+for fn in ("anon_leak.py", "chain_post.py", "chain_verify.py", "anon_crypto.py"):
     tree = ast.parse(open(fn, encoding="utf-8").read())
     for node in ast.walk(tree):
         tops = []

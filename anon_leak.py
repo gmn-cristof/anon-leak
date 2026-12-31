@@ -37,7 +37,7 @@ import chain_verify
 META_FILE = "leak.json"
 GITIGNORE_FILE = ".gitignore"
 EXPORT_DIR = "export"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 GREEN = "32"
 RED = "31"
@@ -406,10 +406,10 @@ def do_create(name, seed=None, length=None, random_seed=False):
 
     chain_post.configure(leak_dir(name))
     chain_post.ensure_dirs()
+    identity = chain_post.create_signing_identity()
     chain_post.save_secret(seed, length)
+    chain_post.save_signing_key(identity)
     chain_post.save_state(0)
-
-    root_value = chain_post.get_value(seed, length, 1)
 
     save_meta(name, {
         "name": name,
@@ -418,6 +418,8 @@ def do_create(name, seed=None, length=None, random_seed=False):
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "version": VERSION,
         "length": length,
+        "author": identity["public_key"],
+        "chain_id": identity["chain_id"],
     })
     write_gitignore(name)
 
@@ -426,7 +428,8 @@ def do_create(name, seed=None, length=None, random_seed=False):
     else:
         print(f"seed:    {'*' * 16}")
     print(f"length:  {length}")
-    print(f"root:    {root_value[:32]}...")
+    print(f"key:     {identity['public_key'][:32]}...")
+    print(f"chain:   {identity['chain_id'][:32]}...")
     print(f"created: {name}")
     print(f"backup:  {rel(os.path.join(leak_dir(name), 'secret'))}/ (offline, never publish)")
     next_block([
@@ -454,7 +457,7 @@ def collect_post_files(name):
     return sorted(os.path.join(directory, n) for n in os.listdir(directory) if n.endswith(".txt"))
 
 
-def verify_paths(paths):
+def verify_paths(paths, strict=False):
     """验证一组帖子文件，返回 (all_ok, results)，不打印任何内容。
 
     文件缺失/解析错误等由 chain_verify 打印错误并以 SystemExit(2) 退出，
@@ -467,7 +470,7 @@ def verify_paths(paths):
         for p in paths:
             content, payload = chain_verify.load_post_file(p)
             posts.append((os.path.basename(p), content, payload))
-        return chain_verify.verify_chain(posts)
+        return chain_verify.verify_chain(posts, strict=strict)
     except SystemExit:
         return False, []
 
@@ -493,9 +496,13 @@ def validate_index(name, index):
 def preview_post(name, index, content):
     """打印第 index 帖的完整渲染预览（不写入任何文件）。"""
     use_leak(name)
-    secret = chain_post.load_secret()
-    prev, value = chain_post.compute_values(secret, index)
-    payload = chain_post.make_payload(index, prev, value, content)
+    content = chain_post.normalize_content(content)
+    identity = chain_post.load_signing_key()
+    state = chain_post.load_state()
+    prev_id = "" if index == 1 else state.get("record_id", "")
+    if index > 1 and not prev_id:
+        err("chain has no signed record id; create a new v2 chain")
+    payload = chain_post.make_signed_payload(index, content, prev_id, identity)
     print("----- preview (nothing written) -----")
     print(chain_post.render_post(content, payload), end="")
     print("----- end preview -----")
@@ -504,12 +511,14 @@ def preview_post(name, index, content):
 def publish_with_rollback(name, index):
     """发布第 index 帖，随后对整条链自检；失败则回滚并报错。"""
     use_leak(name)
+    previous_state = chain_post.load_state()
     chain_post.publish(index, quiet=True)  # 校验失败会自行报错退出
     okv, _ = verify_paths(collect_post_files(name))
     if not okv:
         warn(f"post {index} self-check failed, rolling back")
         os.remove(post_path(name, index))
-        chain_post.save_state(index - 1)
+        chain_post.save_state(previous_state.get("published", index - 1),
+                              previous_state.get("record_id"))
         err(f"post {index} self-check failed, rolled back; check draft content")
 
 
@@ -607,6 +616,7 @@ def cmd_add(args):
     else:
         content = read_content_interactive(index)
 
+    content = chain_post.normalize_content(content)
     if not content:
         warn("empty content, not published")
         return
@@ -649,6 +659,7 @@ def cmd_start(args):
 
         print(f"post {nxt}/{length}")
         content = read_content_interactive(nxt)
+        content = chain_post.normalize_content(content)
         if not content.strip():
             if confirm("content empty, finish?", default=True):
                 break
@@ -688,7 +699,7 @@ def cmd_verify(args):
         verify_name = resolve_leak(None)
         paths = collect_post_files(verify_name)
 
-    okv, results = verify_paths(paths)
+    okv, results = verify_paths(paths, strict=args.strict)
     if _VERBOSE:
         chain_verify.print_verbose(results)
         print()
@@ -734,7 +745,7 @@ def cmd_show(args):
     if args.payload_only:
         _, payload_text = chain_verify.split_post(text)
         if payload_text is None:
-            err("post missing ANON CHAIN markers")
+            err("post missing signature block")
         print(payload_text)
         return
     print(f"post {index}  {rel(path)}")
@@ -770,12 +781,12 @@ def cmd_export(args):
     readme = os.path.join(export_dir, "README.txt")
     with open(readme, "w", encoding="utf-8", newline="\n") as f:
         f.write("reader verification\n===================\n\n")
-        f.write("posts in this directory come from a single anonymous hash chain.\n")
+        f.write("posts in this directory form a signed anonymous record chain.\n")
         f.write("verify with chain_verify.py:\n\n")
         f.write("    python chain_verify.py --dir .\n")
         f.write("    # or\n")
         f.write("    python chain_verify.py 01.txt 02.txt ...\n\n")
-        f.write("on success it prints: verify: pass (n posts, same origin, order ok, no tamper)\n")
+        f.write("on success it prints: verify: pass (n posts, signed chain, order ok, no tamper)\n")
 
     print(f"exported {len(posts)} posts to {rel(export_dir)}/")
     for p in posts:
@@ -830,6 +841,23 @@ def cmd_doctor(args):
         items.append(("secret/", "not in .gitignore", "warn"))
         issues += 1
 
+    if os.path.exists(chain_post.SIGNING_KEY_FILE):
+        identity = chain_post.load_signing_key()
+        items.append(("signing", "anonymous key readable", "ok"))
+        meta = None
+        if os.path.exists(meta_path(name)):
+            try:
+                with open(meta_path(name), "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                meta = None
+        if meta is not None and meta.get("author") != identity["public_key"]:
+            items.append(("signing", "leak.json key mismatch", "warn"))
+            issues += 1
+    else:
+        items.append(("signing", "no private signing key", "warn"))
+        issues += 1
+
     drafts_dir = os.path.join(leak_dir(name), "drafts")
     stale = 0
     if os.path.isdir(drafts_dir):
@@ -865,11 +893,13 @@ def cmd_guide(args):
     print("anonymous publishing checklist")
     print("  1. use a trusted anonymous channel")
     print("  2. paste plain text only, no file metadata")
-    print("  3. never publish secret/")
-    print("  4. back up secret/ offline")
-    print("  5. open a new chain when exhausted")
-    print("  6. run `anon_leak verify <name>` before publishing")
-    print("  7. never reuse a seed")
+    print("  3. never publish secret/ or the private signing key")
+    print("  4. back up secret/ offline and test the backup")
+    print("  5. write predictions and evidence with clear criteria")
+    print("  6. copy chain heads to independent channels for witnesses")
+    print("  7. open a new chain when exhausted")
+    print("  8. run `anon_leak verify <name>` before publishing")
+    print("  9. never reuse a signing key or secret seed")
     next_block([
         "anon_leak create <name>     # new chain",
         "anon_leak start <name>      # write posts",
@@ -941,6 +971,7 @@ def parse_args(argv=None):
     p_verify = sub.add_parser("verify", aliases=["check"], help="verify posts", parents=[common])
     p_verify.add_argument("targets", nargs="*", help="leak name or post files")
     p_verify.add_argument("--dir", metavar="DIR", default=None, help="verify a directory")
+    p_verify.add_argument("--strict", action="store_true", help="verify raw content without normalization")
 
     p_show = sub.add_parser("show", aliases=["cat"], help="print a post's full text", parents=[common])
     p_show.add_argument("name", nargs="?", default=None, help="leak name (optional)")
