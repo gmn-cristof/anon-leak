@@ -4,7 +4,7 @@
 
 ### Added
 - 随机匿名 Ed25519 身份：私钥保存在 `secret/signing_key.json`，POSIX 权限为 `0600`
-- `anon_crypto.py`：仅用标准库实现 RFC 8032 Ed25519、固定字段签名编码和递归记录 ID
+- `anon_crypto.py`：使用 `cryptography/OpenSSL` 的 Ed25519，加固定字段签名编码和递归记录 ID
 - `anon-leak v2` 签名记录，包含 `id / key / chain / prev / hash / sign`
 - 每帖引用上一帖完整签名记录的摘要，修改任何旧记录都会使后续链断开
 - `verify --strict` 继续支持规范化正文与原始正文两种检查方式
@@ -16,6 +16,7 @@
 - 旧 v1 文本块和旧 JSON 块仍可验证，但显示 `SIGN n/a` 和 `legacy checksum only, no author signature`
 - README 明确区分来源连续性与事实真假；预测结果和信誉由公开证据及读者共识判断
 - 版本升级为 `0.3.0`，新增模块加入 wheel 和 PyInstaller 自动依赖
+- 运行依赖增加 `cryptography>=41`，不再使用自行实现的椭圆曲线密码学代码
 - 创建新链不再计算旧的反向哈希链根值，直接显示匿名公钥和链 ID
 
 ### Security model
@@ -28,7 +29,7 @@
 
 ### Test report - 2027-01-01
 
-测试环境为 Python 3.12.3。v2 使用随机 Ed25519 身份，因此不同运行产生的公钥和签名不同。
+测试环境为 Python 3.12.3 和 cryptography 41.0.7。v2 使用随机 Ed25519 身份，因此不同运行产生的公钥和签名不同。
 
 生成帖子结构：
 
@@ -78,27 +79,29 @@ verify: pass (2 posts, signed chain, order ok, no tamper)
 最终自动测试实际结果：
 
 ```text
-PASS_COUNT=20
-PASS: RFC 8032 官方向量与篡改拒绝
-PASS: 正文规范化规则
-PASS: v2 两帖格式、随机私钥权限、身份和完整记录引用
-PASS: v2 默认验证与严格验证
-PASS: show --payload-only 输出完整签名块
-PASS: 尾部换行: 默认通过，严格失败
-PASS: 行尾空白: 默认通过，严格失败
-PASS: CRLF: 默认通过，严格失败
-PASS: 首尾空行: 默认通过，严格失败
-PASS: 只改正文: HASH 失败
-PASS: 正文和哈希同改: SIGN 失败
-PASS: 替换公钥: SIGN 失败
-PASS: 替换记录 ID: CHAIN 失败
-PASS: 缺少第 1 帖: 链不连续
-PASS: v1 文本块和旧 JSON 兼容并标记未签名
-PASS: v1 与 v2 混合链被拒绝
-PASS: 导出目录忽略 README.txt
-PASS: 缺失目录退出码为 2
-PASS: 测试输出无 emoji
-PASS: chain_post.py 独立初始化、签名和验证
+PASS_COUNT=22
+PASS: cryptography/OpenSSL RFC 8032 vectors
+PASS: normalization rules
+PASS: private key mode 0600
+PASS: v2 signed two-post format and record linkage
+PASS: default signed-chain verification
+PASS: strict signed-chain verification
+PASS: payload-only output
+PASS: extra newline: default pass / strict fail
+PASS: trailing space: default pass / strict fail
+PASS: CRLF: default pass / strict fail
+PASS: edge blanks: default pass / strict fail
+PASS: body-only tamper: hash fails
+PASS: body+hash tamper: signature fails
+PASS: public-key replacement: signature fails
+PASS: record-id replacement: chain fails
+PASS: missing first post rejected
+PASS: v1 compact compatibility marked unsigned
+PASS: legacy JSON compatibility marked unsigned
+PASS: export scan ignores README
+PASS: input error exit code 2
+PASS: output has no emoji
+PASS: standalone chain_post flow
 ```
 
 发布检查：
@@ -108,7 +111,9 @@ PASS: python3 -m py_compile anon_crypto.py anon_leak.py chain_post.py chain_veri
 PASS: bash scripts/preflight.sh -> preflight: ok
 PASS: git diff --check
 PASS: 构建 anon_leak-0.3.0-py3-none-any.whl
+PASS: wheel 元数据声明 Requires-Dist: cryptography >=41
 PASS: 在全新虚拟环境安装 wheel 并完成 create / add / chain-verify
+PASS: 1000 次签名约 0.063 秒；1000 次验证约 0.079 秒
 ```
 
 ### Release cleanup

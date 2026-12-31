@@ -25,10 +25,11 @@ if grep -En '/home/|C:\\' anon_leak.py chain_post.py chain_verify.py anon_crypto
   fail "hardcoded absolute path found"
 fi
 
-# 4. 无第三方依赖（只标准库 + 内部模块 chain_post / chain_verify）
+# 4. 只允许声明过的运行依赖 cryptography
 "$PY" - <<'PY'
 import ast, sys
 INTERNAL = {"anon_crypto", "chain_post", "chain_verify"}
+ALLOWED = INTERNAL | {"cryptography"}
 try:
     STDLIB = set(sys.stdlib_module_names)
 except AttributeError:  # Python < 3.10
@@ -49,7 +50,7 @@ for fn in ("anon_leak.py", "chain_post.py", "chain_verify.py", "anon_crypto.py")
         elif isinstance(node, ast.ImportFrom):
             tops = [node.module.split(".")[0]] if node.module else []
         for t in tops:
-            if t not in INTERNAL and t not in STDLIB:
+            if t not in ALLOWED and t not in STDLIB:
                 bad.append((fn, t))
 if bad:
     for fn, t in bad:
